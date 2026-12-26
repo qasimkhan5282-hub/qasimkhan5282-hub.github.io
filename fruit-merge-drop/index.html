@@ -1,0 +1,699 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Fruit Merge Drop — Merge the Fruits, Make a Watermelon!</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  html,body { width:100%; height:100%; background:#17122b; overflow:hidden;
+    font-family:'Segoe UI', system-ui, -apple-system, Arial, sans-serif;
+    -webkit-user-select:none; user-select:none; -webkit-tap-highlight-color:transparent; }
+  #wrap { position:fixed; inset:0; display:flex; align-items:center; justify-content:center;
+    background:radial-gradient(1200px 800px at 50% 20%, #2b2150 0%, #17122b 60%); }
+  canvas { display:block; touch-action:none; border-radius:14px;
+    box-shadow:0 24px 70px rgba(0,0,0,.55), 0 0 0 1px rgba(255,255,255,.06); }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="480" height="720"></canvas></div>
+<script>
+'use strict';
+/* ============================================================
+   FRUIT MERGE DROP — a juicy merge-drop puzzle
+   Drop fruits, merge two of a kind into the next bigger fruit.
+   Cherry -> Strawberry -> Grapes -> Orange -> Lemon -> Apple ->
+   Pear -> Peach -> Pineapple -> Melon -> WATERMELON!
+   Don't let the box overflow past the line.
+   ============================================================ */
+var W = 480, H = 720;
+var BOX = { left: 46, right: 434, floor: 664, lineY: 176, spawnY: 118 };
+var GRAV = 2300;
+
+/* ---------- fruit definitions ---------- */
+/* radius, main colour, dark shade, light tint, name */
+var FRUITS = [
+  { r: 16, c: '#ff4757', d: '#c22737', l: '#ff8a94', name: 'Cherry'     },
+  { r: 24, c: '#ff5d7e', d: '#d13a5c', l: '#ffa4b8', name: 'Strawberry' },
+  { r: 33, c: '#8e44ad', d: '#5e2770', l: '#c39bd8', name: 'Grapes'     },
+  { r: 43, c: '#ff9f1a', d: '#d97c06', l: '#ffc46b', name: 'Orange'     },
+  { r: 52, c: '#ffd60a', d: '#d9ae00', l: '#ffe970', name: 'Lemon'      },
+  { r: 61, c: '#e71d36', d: '#a81226', l: '#ff7a8a', name: 'Apple'      },
+  { r: 69, c: '#a7c957', d: '#6a8f2f', l: '#d3e97a', name: 'Pear'       },
+  { r: 77, c: '#ffb4a2', d: '#e07a5f', l: '#ffd9cd', name: 'Peach'      },
+  { r: 84, c: '#f4a259', d: '#c96f1e', l: '#ffd29d', name: 'Pineapple'  },
+  { r: 91, c: '#7fbc6a', d: '#4e7d3a', l: '#b5e48c', name: 'Melon'      },
+  { r: 99, c: '#2f9e44', d: '#1b5e20', l: '#69db7c', name: 'Watermelon' }
+];
+var MAX_TIER = FRUITS.length - 1;
+var DROP_WEIGHTS = [30, 28, 22, 12, 8]; /* tiers 0..4 can drop */
+
+function mergePoints(tier) { return (tier + 1) * (tier + 2) / 2 * 10; }
+
+/* ---------- canvas ---------- */
+var canvas = document.getElementById('game');
+var ctx = canvas.getContext('2d');
+var DPR = 1;
+function fitCanvas() {
+  var scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.style.width = (W * scale) + 'px';
+  canvas.style.height = (H * scale) + 'px';
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+}
+window.addEventListener('resize', fitCanvas);
+
+/* ---------- audio (tiny synth, no files) ---------- */
+var AC = null, soundOn = true;
+try { soundOn = localStorage.getItem('fmd_sound') !== '0'; } catch (e) {}
+function ac() {
+  if (!AC) { try { AC = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { AC = null; } }
+  if (AC && AC.state === 'suspended') AC.resume();
+  return AC;
+}
+function tone(freq, dur, type, vol, slideTo, delay) {
+  if (!soundOn) return;
+  var a = ac(); if (!a) return;
+  var t0 = a.currentTime + (delay || 0);
+  var o = a.createOscillator(), g = a.createGain();
+  o.type = type || 'sine';
+  o.frequency.setValueAtTime(freq, t0);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(vol || 0.16, t0 + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  o.connect(g); g.connect(a.destination);
+  o.start(t0); o.stop(t0 + dur + 0.05);
+}
+function sfxDrop()    { tone(300, 0.09, 'sine', 0.10, 170); }
+function sfxMerge(tier, combo) {
+  var base = 340 + tier * 55 + Math.min(combo, 6) * 30;
+  tone(base, 0.14, 'sine', 0.20, base * 1.6);
+  tone(base * 1.5, 0.18, 'triangle', 0.14, base * 2.1, 0.03);
+}
+function sfxWatermelon() {
+  var notes = [523, 659, 784, 1047, 1319];
+  for (var i = 0; i < notes.length; i++) tone(notes[i], 0.22, 'triangle', 0.18, null, i * 0.07);
+}
+function sfxWarn()  { tone(196, 0.12, 'square', 0.05); }
+function sfxOver()  { tone(392, 0.25, 'sine', 0.16); tone(330, 0.25, 'sine', 0.16, null, 0.22); tone(262, 0.45, 'sine', 0.18, null, 0.44); }
+function sfxClick() { tone(660, 0.06, 'sine', 0.10, 880); }
+
+/* ---------- fruit sprites (pre-rendered, glossy) ---------- */
+var SS = 2; /* supersample */
+var sprites = [];
+function makeSprites() {
+  sprites = [];
+  for (var t = 0; t < FRUITS.length; t++) sprites.push(drawFruitSprite(t));
+}
+function drawFruitSprite(tier) {
+  var f = FRUITS[tier], r = f.r;
+  var pad = Math.ceil(r * 0.42) + 6;
+  var size = (r + pad) * 2;
+  var c = document.createElement('canvas');
+  c.width = size * SS; c.height = size * SS;
+  var g = c.getContext('2d');
+  g.scale(SS, SS);
+  g.translate(size / 2, size / 2);
+  drawFruitBody(g, tier, r);
+  return { c: c, half: size / 2 };
+}
+function drawFruitBody(g, tier, r) {
+  var f = FRUITS[tier];
+  /* soft shadow ring */
+  g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2);
+  var grad = g.createRadialGradient(-r * 0.38, -r * 0.42, r * 0.15, 0, 0, r * 1.05);
+  grad.addColorStop(0, f.l); grad.addColorStop(0.45, f.c); grad.addColorStop(1, f.d);
+  g.fillStyle = grad; g.fill();
+  g.lineWidth = Math.max(1.5, r * 0.045); g.strokeStyle = f.d; g.globalAlpha = 0.55; g.stroke(); g.globalAlpha = 1;
+
+  /* per-fruit details */
+  if (tier === 0) { /* cherry stem */
+    g.beginPath(); g.moveTo(0, -r * 0.75);
+    g.quadraticCurveTo(r * 0.35, -r * 1.35, r * 0.62, -r * 1.28);
+    g.lineWidth = r * 0.11; g.strokeStyle = '#5b8c3e'; g.stroke();
+    leaf(g, r * 0.62, -r * 1.3, r * 0.42, -0.5, '#6abe30');
+  } else if (tier === 1) { /* strawberry seeds + top */
+    g.fillStyle = 'rgba(255,255,255,.75)';
+    var seeds = [[-0.4,-0.15],[0.05,-0.35],[0.42,-0.1],[-0.2,0.28],[0.28,0.32],[-0.5,0.35],[0.5,0.42],[0,0.05]];
+    for (var i = 0; i < seeds.length; i++) {
+      g.beginPath(); g.ellipse(seeds[i][0]*r, seeds[i][1]*r, r*0.055, r*0.09, 0, 0, Math.PI*2); g.fill();
+    }
+    leaf(g, -r*0.3, -r*0.92, r*0.4, 2.6, '#43aa3f'); leaf(g, r*0.3, -r*0.92, r*0.4, 0.5, '#43aa3f'); leaf(g, 0, -r*1.0, r*0.42, 1.57, '#43aa3f');
+  } else if (tier === 2) { /* grapes cluster shading */
+    g.fillStyle = 'rgba(255,255,255,.16)';
+    var cl = [[-0.42,-0.3],[0.1,-0.5],[0.48,-0.12],[-0.15,0.05],[-0.5,0.28],[0.35,0.4],[0.02,0.52]];
+    for (var j = 0; j < cl.length; j++) { g.beginPath(); g.arc(cl[j][0]*r, cl[j][1]*r, r*0.34, 0, Math.PI*2); g.fill(); }
+    leaf(g, 0, -r*0.98, r*0.5, 1.57, '#5da244');
+    g.beginPath(); g.moveTo(0, -r*0.8); g.lineTo(0, -r*1.05); g.lineWidth = r*0.09; g.strokeStyle = '#6d4c2f'; g.stroke();
+  } else if (tier === 3) { /* orange texture + leaf */
+    g.fillStyle = 'rgba(180,90,0,.28)';
+    for (var k = 0; k < 14; k++) {
+      var a = k * 2.4, rr = r * (0.35 + (k % 5) * 0.13);
+      g.beginPath(); g.arc(Math.cos(a)*rr, Math.sin(a)*rr*0.95, r*0.045, 0, Math.PI*2); g.fill();
+    }
+    leaf(g, r*0.12, -r*0.98, r*0.46, 1.1, '#43aa3f');
+  } else if (tier === 4) { /* lemon shine band */
+    g.beginPath(); g.ellipse(0, 0, r*0.96, r*0.8, -0.5, 0, Math.PI*2);
+    g.fillStyle = 'rgba(255,255,255,.14)'; g.fill();
+    leaf(g, r*0.2, -r*0.9, r*0.44, 0.9, '#43aa3f');
+  } else if (tier === 5) { /* apple stem + leaf */
+    g.beginPath(); g.moveTo(0, -r*0.72); g.quadraticCurveTo(r*0.06, -r*1.0, r*0.2, -r*1.08);
+    g.lineWidth = r*0.09; g.strokeStyle = '#6d4c2f'; g.stroke();
+    leaf(g, r*0.34, -r*1.02, r*0.46, 0.4, '#43aa3f');
+  } else if (tier === 6) { /* pear top bump */
+    g.beginPath(); g.arc(0, -r*0.78, r*0.34, 0, Math.PI*2);
+    var pg = g.createRadialGradient(-r*0.12, -r*1.0, r*0.08, 0, -r*0.78, r*0.4);
+    pg.addColorStop(0, f.l); pg.addColorStop(1, f.c); g.fillStyle = pg; g.fill();
+    g.beginPath(); g.moveTo(0, -r*0.95); g.lineTo(0, -r*1.14); g.lineWidth = r*0.08; g.strokeStyle = '#6d4c2f'; g.stroke();
+  } else if (tier === 7) { /* peach crease */
+    g.beginPath(); g.moveTo(0, -r*0.9); g.quadraticCurveTo(r*0.16, 0, 0, r*0.9);
+    g.lineWidth = r*0.05; g.strokeStyle = 'rgba(190,90,60,.5)'; g.stroke();
+    leaf(g, r*0.1, -r*0.95, r*0.44, 1.2, '#43aa3f');
+  } else if (tier === 8) { /* pineapple crosshatch + crown */
+    g.save(); g.beginPath(); g.arc(0, 0, r, 0, Math.PI*2); g.clip();
+    g.strokeStyle = 'rgba(146,84,20,.4)'; g.lineWidth = r*0.045;
+    for (var d1 = -3; d1 <= 3; d1++) {
+      g.beginPath(); g.moveTo(d1*r*0.42 - r, -r); g.lineTo(d1*r*0.42 + r, r); g.stroke();
+      g.beginPath(); g.moveTo(d1*r*0.42 + r, -r); g.lineTo(d1*r*0.42 - r, r); g.stroke();
+    }
+    g.restore();
+    leaf(g, -r*0.25, -r*1.0, r*0.5, 2.2, '#3d9950'); leaf(g, r*0.25, -r*1.0, r*0.5, 0.95, '#3d9950'); leaf(g, 0, -r*1.08, r*0.55, 1.57, '#46ad5a');
+  } else if (tier === 9) { /* melon net */
+    g.save(); g.beginPath(); g.arc(0, 0, r, 0, Math.PI*2); g.clip();
+    g.strokeStyle = 'rgba(240,255,220,.35)'; g.lineWidth = r*0.035;
+    for (var n1 = -3; n1 <= 3; n1++) {
+      g.beginPath(); g.moveTo(n1*r*0.36, -r); g.quadraticCurveTo(n1*r*0.36 + r*0.14, 0, n1*r*0.36, r); g.stroke();
+      g.beginPath(); g.moveTo(-r, n1*r*0.36); g.quadraticCurveTo(0, n1*r*0.36 + r*0.14, r, n1*r*0.36); g.stroke();
+    }
+    g.restore();
+  } else if (tier === 10) { /* watermelon stripes */
+    g.save(); g.beginPath(); g.arc(0, 0, r, 0, Math.PI*2); g.clip();
+    g.fillStyle = 'rgba(16,84,32,.55)';
+    for (var s1 = -2; s1 <= 2; s1++) {
+      g.beginPath();
+      g.moveTo(s1*r*0.42 - r*0.1, -r);
+      g.quadraticCurveTo(s1*r*0.42 + r*0.16, 0, s1*r*0.42 - r*0.1, r);
+      g.quadraticCurveTo(s1*r*0.42 + r*0.3, 0, s1*r*0.42 - r*0.1, -r);
+      g.fill();
+    }
+    g.restore();
+  }
+
+  /* glossy highlight */
+  g.beginPath(); g.ellipse(-r * 0.36, -r * 0.44, r * 0.30, r * 0.17, -0.6, 0, Math.PI * 2);
+  g.fillStyle = 'rgba(255,255,255,.5)'; g.fill();
+  g.beginPath(); g.ellipse(-r * 0.2, -r * 0.58, r * 0.13, r * 0.07, -0.6, 0, Math.PI * 2);
+  g.fillStyle = 'rgba(255,255,255,.55)'; g.fill();
+
+  drawFace(g, r, tier);
+}
+function leaf(g, x, y, len, ang, col) {
+  g.save(); g.translate(x, y); g.rotate(ang);
+  g.beginPath(); g.moveTo(0, 0);
+  g.quadraticCurveTo(len * 0.5, -len * 0.42, len, 0);
+  g.quadraticCurveTo(len * 0.5, len * 0.42, 0, 0);
+  g.fillStyle = col; g.fill(); g.restore();
+}
+function drawFace(g, r, tier) {
+  if (r < 20) { /* cherry: tiny face */
+    g.fillStyle = '#40222a';
+    g.beginPath(); g.arc(-r*0.28, -r*0.05, r*0.09, 0, Math.PI*2); g.fill();
+    g.beginPath(); g.arc( r*0.28, -r*0.05, r*0.09, 0, Math.PI*2); g.fill();
+    g.beginPath(); g.arc(0, r*0.16, r*0.16, 0.15*Math.PI, 0.85*Math.PI); g.lineWidth = r*0.09; g.strokeStyle = '#40222a'; g.stroke();
+    return;
+  }
+  var ey = -r * 0.06, ex = r * 0.33, er = Math.max(2.2, r * 0.085);
+  g.fillStyle = '#33222a';
+  g.beginPath(); g.arc(-ex, ey, er, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.arc( ex, ey, er, 0, Math.PI * 2); g.fill();
+  g.fillStyle = 'rgba(255,255,255,.9)';
+  g.beginPath(); g.arc(-ex + er*0.35, ey - er*0.35, er*0.38, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.arc( ex + er*0.35, ey - er*0.35, er*0.38, 0, Math.PI * 2); g.fill();
+  /* smile (open smile for the big three) */
+  g.strokeStyle = '#33222a'; g.lineWidth = Math.max(2, r * 0.05); g.lineCap = 'round';
+  if (tier >= 8) {
+    g.beginPath(); g.arc(0, r * 0.14, r * 0.20, 0.1 * Math.PI, 0.9 * Math.PI);
+    g.fillStyle = '#7a2e35'; g.fill();
+    g.beginPath(); g.arc(0, r * 0.245, r * 0.11, 0, Math.PI);
+    g.fillStyle = '#ff8fa3'; g.fill();
+  } else {
+    g.beginPath(); g.arc(0, r * 0.10, r * 0.17, 0.15 * Math.PI, 0.85 * Math.PI); g.stroke();
+  }
+  /* blush */
+  g.fillStyle = 'rgba(255,110,140,.35)';
+  g.beginPath(); g.ellipse(-r * 0.52, r * 0.16, r * 0.13, r * 0.08, 0, 0, Math.PI * 2); g.fill();
+  g.beginPath(); g.ellipse( r * 0.52, r * 0.16, r * 0.13, r * 0.08, 0, 0, Math.PI * 2); g.fill();
+}
+/* ---------- game state ---------- */
+var STATE = { MENU: 0, PLAY: 1, OVER: 2 };
+var state = STATE.MENU;
+var fruits = [];        /* {tier,x,y,vx,vy,ang,spin,age,pop,mergedAt} */
+var particles = [];
+var popups = [];        /* {x,y,text,t,life,col,size} */
+var score = 0, best = 0;
+try { best = parseInt(localStorage.getItem('fmd_best_v1') || '0', 10) || 0; } catch (e) {}
+var curTier = 0, nextTier = 1;
+var aimX = W / 2;
+var dropCooldown = 0;
+var combo = 0, lastMergeAt = -10;
+var danger = 0;         /* seconds the pile has been over the line */
+var elapsed = 0;
+var shake = 0;
+var newBest = false;
+var overAt = 0;
+var watermelonsMade = 0;
+
+function randTier() {
+  var total = 0, i;
+  for (i = 0; i < DROP_WEIGHTS.length; i++) total += DROP_WEIGHTS[i];
+  var roll = Math.random() * total;
+  for (i = 0; i < DROP_WEIGHTS.length; i++) { roll -= DROP_WEIGHTS[i]; if (roll <= 0) return i; }
+  return 0;
+}
+function resetGame() {
+  fruits = []; particles = []; popups = [];
+  score = 0; combo = 0; lastMergeAt = -10;
+  danger = 0; elapsed = 0; shake = 0; newBest = false; watermelonsMade = 0;
+  curTier = randTier(); nextTier = randTier();
+  dropCooldown = 0; aimX = W / 2;
+}
+function addPopup(x, y, text, col, size) {
+  popups.push({ x: x, y: y, text: text, t: 0, life: 0.9, col: col || '#fff', size: size || 22 });
+}
+function burst(x, y, tier, n) {
+  var f = FRUITS[tier];
+  for (var i = 0; i < n; i++) {
+    var a = Math.random() * Math.PI * 2, sp = 60 + Math.random() * 260;
+    particles.push({
+      x: x, y: y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 90,
+      r: 2 + Math.random() * 4.5, t: 0, life: 0.45 + Math.random() * 0.4,
+      col: Math.random() < 0.35 ? '#ffffff' : f.c
+    });
+  }
+}
+function dropFruit() {
+  if (state !== STATE.PLAY || dropCooldown > 0) return;
+  var r = FRUITS[curTier].r;
+  var x = Math.max(BOX.left + r, Math.min(BOX.right - r, aimX));
+  fruits.push({ tier: curTier, x: x, y: BOX.spawnY, vx: 0, vy: 30, ang: 0, spin: 0, age: 0, pop: 1, fresh: 0.6 });
+  curTier = nextTier; nextTier = randTier();
+  dropCooldown = 0.45;
+  sfxDrop();
+}
+
+/* ---------- physics ---------- */
+function stepPhysics(dt) {
+  var i, j, a, b;
+  var sub = 2, sdt = dt / sub;
+  for (var s = 0; s < sub; s++) {
+    for (i = 0; i < fruits.length; i++) {
+      var f = fruits[i];
+      f.vy += GRAV * sdt;
+      f.x += f.vx * sdt; f.y += f.vy * sdt;
+      f.ang += f.spin * sdt; f.spin *= 0.995;
+      var r = FRUITS[f.tier].r;
+      if (f.x - r < BOX.left)  { f.x = BOX.left + r;  f.vx = Math.abs(f.vx) * 0.25; f.spin += f.vy * 0.0006; }
+      if (f.x + r > BOX.right) { f.x = BOX.right - r; f.vx = -Math.abs(f.vx) * 0.25; f.spin -= f.vy * 0.0006; }
+      if (f.y + r > BOX.floor) {
+        f.y = BOX.floor - r;
+        if (f.vy > 0) f.vy = -f.vy * 0.12; if (Math.abs(f.vy) < 28) f.vy = 0;
+        f.vx *= 0.90; f.spin *= 0.92;
+      }
+    }
+    /* pair collisions + merge candidates */
+    var mergePairs = [];
+    for (i = 0; i < fruits.length; i++) {
+      for (j = i + 1; j < fruits.length; j++) {
+        a = fruits[i]; b = fruits[j];
+        var ra = FRUITS[a.tier].r, rb = FRUITS[b.tier].r;
+        var dx = b.x - a.x, dy = b.y - a.y;
+        var rr = ra + rb;
+        if (Math.abs(dx) > rr || Math.abs(dy) > rr) continue;
+        var d2 = dx * dx + dy * dy;
+        if (d2 >= rr * rr || d2 === 0) continue;
+        var d = Math.sqrt(d2), nx = dx / d, ny = dy / d;
+        var overlap = rr - d;
+        var ma = ra * ra, mb = rb * rb, tm = ma + mb;
+        a.x -= nx * overlap * (mb / tm); a.y -= ny * overlap * (mb / tm);
+        b.x += nx * overlap * (ma / tm); b.y += ny * overlap * (ma / tm);
+        var rvx = b.vx - a.vx, rvy = b.vy - a.vy;
+        var vn = rvx * nx + rvy * ny;
+        if (vn < 0) {
+          var imp = -(1 + 0.08) * vn / (1 / ma + 1 / mb);
+          a.vx -= imp * nx / ma; a.vy -= imp * ny / ma;
+          b.vx += imp * nx / mb; b.vy += imp * ny / mb;
+          /* tangential friction -> a little spin */
+          var tx = -ny, ty = nx, vt = rvx * tx + rvy * ty;
+          a.spin -= vt * 0.0016 * (rb / 60); b.spin += vt * 0.0016 * (ra / 60);
+        }
+        if (a.tier === b.tier && a.tier <= MAX_TIER && overlap > rr * 0.04) {
+          mergePairs.push([i, j]);
+        }
+      }
+    }
+    if (mergePairs.length) doMerges(mergePairs);
+  }
+  for (i = 0; i < fruits.length; i++) {
+    fruits[i].age += dt;
+    if (fruits[i].fresh > 0) fruits[i].fresh -= dt;
+    if (fruits[i].pop < 1) fruits[i].pop = Math.min(1, fruits[i].pop + dt * 5);
+  }
+}
+function doMerges(pairs) {
+  var used = {}, made = [];
+  for (var p = 0; p < pairs.length; p++) {
+    var i = pairs[p][0], j = pairs[p][1];
+    if (used[i] || used[j]) continue;
+    var a = fruits[i], b = fruits[j];
+    if (!a || !b || a.tier !== b.tier) continue;
+    used[i] = 1; used[j] = 1;
+    made.push({ a: a, b: b, tier: a.tier });
+  }
+  if (!made.length) return;
+  var keep = [];
+  for (var k = 0; k < fruits.length; k++) if (!used[k]) keep.push(fruits[k]);
+  fruits = keep;
+  for (var m = 0; m < made.length; m++) {
+    var A = made[m].a, B = made[m].b, t = made[m].tier;
+    var mx = (A.x + B.x) / 2, my = (A.y + B.y) / 2;
+    if (t >= MAX_TIER) {
+      /* two watermelons vanish in a juice explosion — big bonus */
+      score += 500; burst(mx, my, t, 46);
+      addPopup(mx, my - 40, '+500', '#69db7c', 34);
+      shake = Math.max(shake, 7);
+      sfxWatermelon();
+      continue;
+    }
+    var nf = {
+      tier: t + 1, x: mx, y: my,
+      vx: (A.vx + B.vx) / 2, vy: (A.vy + B.vy) / 2 - 40,
+      ang: 0, spin: (A.spin + B.spin) / 2, age: Math.min(A.age, B.age), pop: 0.25, fresh: 0
+    };
+    /* keep the new fruit inside the box */
+    var nr = FRUITS[t + 1].r;
+    nf.x = Math.max(BOX.left + nr, Math.min(BOX.right - nr, nf.x));
+    nf.y = Math.min(BOX.floor - nr, nf.y);
+    fruits.push(nf);
+    /* scoring + combo */
+    if (elapsed - lastMergeAt < 1.0) combo++; else combo = 1;
+    lastMergeAt = elapsed;
+    var pts = mergePoints(t) * combo;
+    score += pts;
+    burst(mx, my, t + 1, 10 + t * 2);
+    addPopup(mx, my - nr - 6, '+' + pts + (combo > 1 ? '  x' + combo : ''), combo > 1 ? '#ffd60a' : '#ffffff', 19 + Math.min(t * 1.6, 12));
+    if (t + 1 >= 6) shake = Math.max(shake, 2 + (t - 5));
+    if (t + 1 === MAX_TIER) {
+      watermelonsMade++;
+      addPopup(mx, my - nr - 44, 'WATERMELON!', '#69db7c', 30);
+      burst(mx, my, t + 1, 34);
+      sfxWatermelon();
+    } else {
+      sfxMerge(t, combo);
+    }
+    if (score > best) { best = score; newBest = true; try { localStorage.setItem('fmd_best_v1', String(best)); } catch (e) {} }
+  }
+}
+
+/* ---------- update ---------- */
+var warnTick = 0;
+function update(dt) {
+  elapsed += dt;
+  if (dropCooldown > 0) dropCooldown -= dt;
+  if (shake > 0) shake = Math.max(0, shake - dt * 16);
+  var i;
+  for (i = particles.length - 1; i >= 0; i--) {
+    var p = particles[i]; p.t += dt;
+    if (p.t >= p.life) { particles.splice(i, 1); continue; }
+    p.vy += 700 * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+  for (i = popups.length - 1; i >= 0; i--) {
+    popups[i].t += dt; popups[i].y -= 44 * dt;
+    if (popups[i].t >= popups[i].life) popups.splice(i, 1);
+  }
+  if (state !== STATE.PLAY) return;
+  stepPhysics(dt);
+  /* danger: a settled fruit poking over the line */
+  var over = false;
+  for (i = 0; i < fruits.length; i++) {
+    var f = fruits[i];
+    if (f.fresh <= 0 && f.age > 0.8 && (f.y - FRUITS[f.tier].r) < BOX.lineY && Math.abs(f.vy) < 90) { over = true; break; }
+  }
+  if (over) {
+    danger += dt;
+    warnTick += dt;
+    if (warnTick > 0.55) { warnTick = 0; sfxWarn(); }
+    if (danger >= 1.5) {
+      state = STATE.OVER; overAt = elapsed;
+      sfxOver();
+      burst(W / 2, BOX.lineY + 30, 5, 30);
+    }
+  } else {
+    danger = Math.max(0, danger - dt * 2.2);
+  }
+}
+
+/* ---------- drawing ---------- */
+function rr(x, y, w, h, rad) {
+  ctx.beginPath();
+  ctx.moveTo(x + rad, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rad);
+  ctx.arcTo(x + w, y + h, x, y + h, rad);
+  ctx.arcTo(x, y + h, x, y, rad);
+  ctx.arcTo(x, y, x + w, y, rad);
+  ctx.closePath();
+}
+function drawSprite(tier, x, y, scale, ang) {
+  var s = sprites[tier];
+  var half = s.half * (scale || 1);
+  ctx.save();
+  ctx.translate(x, y);
+  if (ang) ctx.rotate(ang);
+  ctx.drawImage(s.c, -half, -half, half * 2, half * 2);
+  ctx.restore();
+}
+function text(str, x, y, size, col, align, weight) {
+  ctx.font = (weight || '800') + ' ' + size + 'px "Segoe UI", system-ui, Arial, sans-serif';
+  ctx.textAlign = align || 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = col; ctx.fillText(str, x, y);
+}
+function drawBackground() {
+  var bg = ctx.createLinearGradient(0, 0, 0, H);
+  bg.addColorStop(0, '#241b47'); bg.addColorStop(0.6, '#1c1538'); bg.addColorStop(1, '#150f2c');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+  /* floating deco fruits */
+  ctx.globalAlpha = 0.10;
+  drawSprite(0, 30, 120, 1.1, 0.4); drawSprite(3, 452, 96, 0.8, -0.3);
+  drawSprite(5, 26, 560, 0.9, 0.2); drawSprite(8, 456, 600, 0.62, 0.15);
+  ctx.globalAlpha = 1;
+}
+function drawHUD() {
+  text('SCORE', 66, 30, 15, '#9d94c7');
+  text(String(score), 66, 56, 30, '#ffffff');
+  text('BEST', 66, 92, 13, '#9d94c7');
+  text(String(best), 66, 110, 17, '#ffd60a');
+  /* next preview */
+  text('NEXT', 414, 30, 15, '#9d94c7');
+  drawSprite(nextTier, 414, 66, 30 / FRUITS[nextTier].r * 0.5 + 0.5, 0);
+  /* sound toggle */
+  ctx.font = '24px Arial'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(soundOn ? '🔊' : '🔇', 452, 116);
+  /* evolution strip */
+  var ex = 52, ey = 700, step = (W - 104) / (FRUITS.length - 1);
+  for (var i = 0; i < FRUITS.length; i++) {
+    var sc = 11 / FRUITS[i].r;
+    drawSprite(i, ex + i * step, ey, Math.max(sc, 0.11), 0);
+    if (i < FRUITS.length - 1) text('›', ex + i * step + step / 2, ey - 1, 13, '#6f659c');
+  }
+}
+function drawBox() {
+  /* glass container */
+  var grd = ctx.createLinearGradient(0, BOX.lineY - 60, 0, BOX.floor);
+  grd.addColorStop(0, 'rgba(120,100,220,0.10)'); grd.addColorStop(1, 'rgba(120,100,220,0.20)');
+  ctx.fillStyle = grd;
+  rr(BOX.left - 8, BOX.lineY - 58, (BOX.right - BOX.left) + 16, BOX.floor - BOX.lineY + 66, 16); ctx.fill();
+  ctx.strokeStyle = 'rgba(190,180,255,0.5)'; ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(BOX.left - 4, BOX.lineY - 56); ctx.lineTo(BOX.left - 4, BOX.floor + 4);
+  ctx.lineTo(BOX.right + 4, BOX.floor + 4); ctx.lineTo(BOX.right + 4, BOX.lineY - 56);
+  ctx.stroke();
+  /* glass shine */
+  ctx.fillStyle = 'rgba(255,255,255,0.05)';
+  rr(BOX.left + 8, BOX.lineY - 40, 26, BOX.floor - BOX.lineY - 30, 12); ctx.fill();
+  /* danger line */
+  var dangerCol = danger > 0.05 ? (Math.sin(elapsed * 14) > 0 ? '#ff4757' : '#ff8a94') : 'rgba(255,120,140,0.55)';
+  ctx.strokeStyle = dangerCol; ctx.lineWidth = danger > 0.05 ? 3.5 : 2;
+  ctx.setLineDash([9, 7]);
+  ctx.beginPath(); ctx.moveTo(BOX.left - 4, BOX.lineY); ctx.lineTo(BOX.right + 4, BOX.lineY); ctx.stroke();
+  ctx.setLineDash([]);
+  if (danger > 0.05) text('⚠', W / 2, BOX.lineY - 22, 20, '#ff8a94');
+}
+function drawDropper() {
+  if (state !== STATE.PLAY) return;
+  var r = FRUITS[curTier].r;
+  var x = Math.max(BOX.left + r, Math.min(BOX.right - r, aimX));
+  /* guide */
+  ctx.strokeStyle = 'rgba(255,255,255,0.30)'; ctx.lineWidth = 2; ctx.setLineDash([4, 8]);
+  ctx.beginPath(); ctx.moveTo(x, BOX.spawnY + r + 2); ctx.lineTo(x, BOX.floor - 2); ctx.stroke();
+  ctx.setLineDash([]);
+  var bob = Math.sin(elapsed * 3.2) * 3;
+  var ready = dropCooldown <= 0;
+  ctx.globalAlpha = ready ? 1 : 0.45;
+  drawSprite(curTier, x, BOX.spawnY + bob, 1, 0);
+  ctx.globalAlpha = 1;
+  if (!ready) {
+    ctx.fillStyle = 'rgba(255,255,255,0.85)';
+    ctx.beginPath(); ctx.arc(x, BOX.spawnY + bob, r * 0.42, -Math.PI / 2, -Math.PI / 2 + (1 - dropCooldown / 0.45) * Math.PI * 2); ctx.stroke();
+  }
+}
+function drawFruits() {
+  for (var i = 0; i < fruits.length; i++) {
+    var f = fruits[i];
+    var popScale = f.pop < 1 ? (0.6 + 0.4 * f.pop) * (1 + Math.sin(f.pop * Math.PI) * 0.12) : 1;
+    drawSprite(f.tier, f.x, f.y, popScale, f.ang);
+  }
+}
+function drawParticles() {
+  for (var i = 0; i < particles.length; i++) {
+    var p = particles[i];
+    ctx.globalAlpha = 1 - p.t / p.life;
+    ctx.fillStyle = p.col;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r * (1 - p.t / p.life * 0.5), 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+function drawPopups() {
+  for (var i = 0; i < popups.length; i++) {
+    var p = popups[i];
+    ctx.globalAlpha = Math.min(1, (p.life - p.t) / 0.3);
+    ctx.font = '900 ' + p.size + 'px "Segoe UI", system-ui, Arial, sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.lineWidth = 4; ctx.strokeStyle = 'rgba(30,10,40,0.65)';
+    ctx.strokeText(p.text, p.x, p.y); ctx.fillStyle = p.col; ctx.fillText(p.text, p.x, p.y);
+  }
+  ctx.globalAlpha = 1;
+}
+function drawMenu() {
+  drawBackground();
+  text('FRUIT MERGE', W / 2, 120, 52, '#ffd60a', 'center', '900');
+  text('D R O P', W / 2, 168, 40, '#ffffff', 'center', '900');
+  drawSprite(10, W / 2 - 120, 268, 0.72, -0.1);
+  drawSprite(5, W / 2, 252, 0.85, 0.06);
+  drawSprite(0, W / 2 + 116, 272, 1.5, 0.2);
+  text('Drop fruits. Match two of a kind', W / 2, 356, 20, '#cfc8ee');
+  text('to grow the next fruit.', W / 2, 382, 20, '#cfc8ee');
+  text('Make a WATERMELON — but don\'t cross the line!', W / 2, 416, 18, '#9d94c7');
+  /* play button */
+  var pulse = 1 + Math.sin(elapsed * 4) * 0.03;
+  ctx.save(); ctx.translate(W / 2, 486); ctx.scale(pulse, pulse);
+  var bg2 = ctx.createLinearGradient(0, -30, 0, 30);
+  bg2.addColorStop(0, '#51cf66'); bg2.addColorStop(1, '#2f9e44');
+  ctx.fillStyle = bg2; rr(-104, -32, 208, 64, 32); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.5)'; ctx.lineWidth = 2; rr(-104, -32, 208, 64, 32); ctx.stroke();
+  text('▶  PLAY', 0, 2, 30, '#ffffff', 'center', '900');
+  ctx.restore();
+  if (best > 0) text('Best score: ' + best, W / 2, 556, 19, '#ffd60a');
+  text('Move: mouse / finger / arrow keys', W / 2, 620, 16, '#9d94c7');
+  text('Drop: click / tap / space', W / 2, 644, 16, '#9d94c7');
+  /* evolution strip */
+  var ex = 52, ey = 700, step = (W - 104) / (FRUITS.length - 1);
+  for (var i = 0; i < FRUITS.length; i++) {
+    drawSprite(i, ex + i * step, ey, Math.max(11 / FRUITS[i].r, 0.11), 0);
+    if (i < FRUITS.length - 1) text('›', ex + i * step + step / 2, ey - 1, 13, '#6f659c');
+  }
+}
+function drawOver() {
+  ctx.fillStyle = 'rgba(12,8,28,0.72)'; ctx.fillRect(0, 0, W, H);
+  var panel = ctx.createLinearGradient(0, 190, 0, 520);
+  panel.addColorStop(0, '#33255f'); panel.addColorStop(1, '#241a47');
+  ctx.fillStyle = panel; rr(56, 190, W - 112, 330, 24); ctx.fill();
+  ctx.strokeStyle = 'rgba(190,180,255,0.4)'; ctx.lineWidth = 2; rr(56, 190, W - 112, 330, 24); ctx.stroke();
+  text('GAME OVER', W / 2, 248, 38, '#ff8a94', 'center', '900');
+  text('The box overflowed!', W / 2, 288, 18, '#cfc8ee');
+  text('SCORE', W / 2, 336, 15, '#9d94c7');
+  text(String(score), W / 2, 372, 46, '#ffffff', 'center', '900');
+  if (newBest) text('★ NEW BEST! ★', W / 2, 410, 20, '#ffd60a');
+  else text('Best: ' + best, W / 2, 410, 18, '#ffd60a');
+  if (watermelonsMade > 0) text('🍉 Watermelons made: ' + watermelonsMade, W / 2, 442, 17, '#69db7c');
+  var pulse = 1 + Math.sin(elapsed * 4) * 0.03;
+  ctx.save(); ctx.translate(W / 2, 482); ctx.scale(pulse, pulse);
+  var bg2 = ctx.createLinearGradient(0, -26, 0, 26);
+  bg2.addColorStop(0, '#51cf66'); bg2.addColorStop(1, '#2f9e44');
+  ctx.fillStyle = bg2; rr(-96, -27, 192, 54, 27); ctx.fill();
+  text('↻  PLAY AGAIN', 0, 1, 24, '#ffffff', 'center', '900');
+  ctx.restore();
+}
+function draw() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (state === STATE.MENU) { drawMenu(); return; }
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - 0.5) * shake, (Math.random() - 0.5) * shake);
+  drawBackground();
+  drawBox();
+  drawFruits();
+  drawDropper();
+  drawParticles();
+  drawPopups();
+  ctx.restore();
+  drawHUD();
+  if (state === STATE.OVER) drawOver();
+}
+
+/* ---------- input ---------- */
+function toGameX(clientX) {
+  var rect = canvas.getBoundingClientRect();
+  return (clientX - rect.left) / rect.width * W;
+}
+function toGameY(clientY) {
+  var rect = canvas.getBoundingClientRect();
+  return (clientY - rect.top) / rect.height * H;
+}
+var pointerDownAt = 0;
+canvas.addEventListener('pointermove', function (e) { aimX = toGameX(e.clientX); });
+canvas.addEventListener('pointerdown', function (e) {
+  e.preventDefault(); ac();
+  var x = toGameX(e.clientX), y = toGameY(e.clientY);
+  if (x > 424 && y > 92 && y < 140) { /* sound toggle */
+    soundOn = !soundOn;
+    try { localStorage.setItem('fmd_sound', soundOn ? '1' : '0'); } catch (err) {}
+    if (soundOn) sfxClick();
+    return;
+  }
+  if (state === STATE.MENU) {
+    if (y > 440 && y < 532) { resetGame(); state = STATE.PLAY; sfxClick(); }
+    return;
+  }
+  if (state === STATE.OVER) {
+    if (y > 440 && y < 524 && elapsed - overAt > 0.4) { resetGame(); state = STATE.PLAY; sfxClick(); }
+    return;
+  }
+  aimX = x; pointerDownAt = elapsed;
+  dropFruit();
+});
+window.addEventListener('keydown', function (e) {
+  if (state === STATE.PLAY) {
+    if (e.key === 'ArrowLeft')  { aimX -= 18; e.preventDefault(); }
+    if (e.key === 'ArrowRight') { aimX += 18; e.preventDefault(); }
+    if (e.key === ' ') { dropFruit(); e.preventDefault(); }
+  } else if (e.key === ' ' || e.key === 'Enter') {
+    resetGame(); state = STATE.PLAY; sfxClick(); e.preventDefault();
+  }
+});
+
+/* ---------- main loop ---------- */
+var lastT = 0;
+function loop(ts) {
+  var dt = Math.min(0.033, (ts - lastT) / 1000 || 0.016);
+  lastT = ts;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+makeSprites();
+fitCanvas();
+resetGame();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
